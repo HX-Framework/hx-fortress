@@ -20,7 +20,7 @@ import {
   testConnection,
   type DatabasesRig,
 } from "./_rig";
-import { PERMITS_PASSWORD } from "./standin-data-runner";
+import { NORTHSTAR_SERVERS, PERMITS_PASSWORD, type StandInServer } from "./standin-data-runner";
 
 let rig: DatabasesRig | null = null;
 afterEach(async () => {
@@ -676,6 +676,121 @@ describe("a job for another module", () => {
     rig = await makeDatabasesRig({ enabled: ["session_vault", "probe"] });
     expect(await rig.module.forModules.connections(STORES)).toEqual([]);
     expect(await rig.module.forModules.run(STORES, PERMITS.name, PULL)).toEqual({ ok: false, code: "databases_off" });
+  });
+});
+
+describe("a job that names the connection's id", () => {
+  /** No program was started, no line was written, and both places are free. */
+  async function nothingStarted(of: DatabasesRig): Promise<void> {
+    expect(of.jobs).toEqual([]);
+    expect(of.runs).toEqual([]);
+    expect(await jobRecords(of)).toEqual([]);
+  }
+  const REFUSED = { ok: false as const, code: "connection_changed" as const };
+
+  test("with the id the connection has, the job runs, and its outcome names that id", async () => {
+    rig = await ready();
+    const id = await idOf(rig);
+    const outcome = await rig.module.forModules.run(STORES, PERMITS.name, { ...PULL, connectionId: id });
+    expect(outcome).toMatchObject({ ok: true, kind: "pull", connection: { id, name: "Northstar permits" } });
+    expect(await rig.module.forModules.run(STORES, PERMITS.name, { kind: "compare", store: STORE, connectionId: id })).toMatchObject({
+      ok: true,
+      kind: "compare",
+      connection: { id },
+    });
+  });
+
+  test("after the connection was pointed at another database and tested again, a job with the old id starts nothing", async () => {
+    let servers: readonly StandInServer[] = NORTHSTAR_SERVERS;
+    rig = await ready({ servers: () => servers });
+    const before = await idOf(rig);
+    // The caller read the connection, and opened what it keeps under that id.
+    // Then an operator points the connection at another database of the same
+    // server and tests it: without the id, a job would now read that other
+    // database.
+    expect((await act(rig, "connection.change", { ...PERMITS, database: "Permits2" })).ok).toBe(true);
+    servers = NORTHSTAR_SERVERS.map((server) => (server.database === "Permits" ? { ...server, database: "Permits2" } : server));
+    await testConnection(rig);
+    expect(await rig.module.forModules.connection(STORES, PERMITS.name)).toMatchObject({ runnable: true });
+    rig.jobs.length = 0;
+    rig.runs.length = 0;
+    const now = await idOf(rig);
+    expect(now).not.toBe(before);
+    for (const kind of ["pull", "compare"] as const) {
+      // The whole answer: one word, and no job's id.
+      expect(await rig.module.forModules.run(STORES, PERMITS.name, { kind, store: STORE, connectionId: before })).toEqual(REFUSED);
+    }
+    await nothingStarted(rig);
+    // With the id it has now, and with no id, a job runs on it.
+    expect(await rig.module.forModules.run(STORES, PERMITS.name, { ...PULL, connectionId: now })).toMatchObject({
+      ok: true,
+      connection: { id: now },
+    });
+    expect(await rig.module.forModules.run(STORES, PERMITS.name, PULL)).toMatchObject({ ok: true, connection: { id: now } });
+  });
+
+  test("a connection that was removed and added again under the same name is another connection", async () => {
+    rig = await ready();
+    const before = await idOf(rig);
+    expect((await act(rig, "connection.remove", { name: PERMITS.name })).ok).toBe(true);
+    await addConnection(rig);
+    await testConnection(rig);
+    rig.jobs.length = 0;
+    rig.runs.length = 0;
+    expect(await rig.module.forModules.run(STORES, PERMITS.name, { ...PULL, connectionId: before })).toEqual(REFUSED);
+    await nothingStarted(rig);
+  });
+
+  test("another connection's id is refused, and so is the id of a database the connection has not named yet", async () => {
+    rig = await ready();
+    const permits = await idOf(rig);
+    const billing = await idOf(rig, BILLING.name);
+    const next = permits.replace(/\.1$/, ".2");
+    for (const connectionId of [billing, next, permits.replace(/\.1$/, ""), permits.toUpperCase()]) {
+      expect([connectionId, await rig.module.forModules.run(STORES, PERMITS.name, { ...PULL, connectionId })]).toEqual([connectionId, REFUSED]);
+    }
+    await nothingStarted(rig);
+  });
+
+  test("the id is held before the rules about the connection: those are about a connection the caller did not mean", async () => {
+    rig = await ready();
+    const before = await idOf(rig);
+    // After the change the connection has passed no test.
+    expect((await act(rig, "connection.change", { ...PERMITS, database: "Permits2" })).ok).toBe(true);
+    expect(await rig.module.forModules.run(STORES, PERMITS.name, { ...PULL, connectionId: before })).toEqual(REFUSED);
+    // With the id it has now, the rule about a test answers.
+    expect(await rig.module.forModules.run(STORES, PERMITS.name, { ...PULL, connectionId: await idOf(rig) })).toEqual({
+      ok: false,
+      code: "not_tested",
+    });
+    // A name that no connection has is still that, whatever id comes with it.
+    expect(await rig.module.forModules.run(STORES, "No such connection", { ...PULL, connectionId: before })).toEqual({
+      ok: false,
+      code: "connection_unknown",
+    });
+  });
+
+  test.each<[string, unknown]>([
+    ["a number", 7],
+    ["an empty text", ""],
+    ["a text with a space", "c0123456789abcdef .1"],
+    ["a text with a slash", "c0123456789abcdef/1"],
+    ["a text longer than an id", "c".repeat(129)],
+    ["nothing at all, written out", null],
+  ])("an id that is %s is no id: the job is refused as it stands", async (_what, connectionId) => {
+    rig = await ready();
+    const job = { ...PULL, connectionId } as unknown as ModuleJob;
+    expect(await rig.module.forModules.run(STORES, PERMITS.name, job)).toEqual({ ok: false, code: "job_invalid" });
+    await nothingStarted(rig);
+  });
+
+  test("a refusal for the id takes no place: both places for other modules stay free", async () => {
+    rig = await ready();
+    const stale = (await idOf(rig)).replace(/\.1$/, ".9");
+    for (let turn = 0; turn < 5; turn += 1) {
+      expect(await rig.module.forModules.run(STORES, PERMITS.name, { ...PULL, connectionId: stale })).toEqual(REFUSED);
+    }
+    await bothPlacesFree(rig);
   });
 });
 

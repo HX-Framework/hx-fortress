@@ -1814,7 +1814,10 @@ under the same name. A server's name in another case is the same server, and
 keeps the id. So the other module can tell what it read from one database from
 what belongs to another under the same name. HX Fortress does not see a server
 that is given another database under the same name, and the id does not change
-then. Such a job runs only on a
+then. The other module can hand that id over with a job. The job then starts
+only on the connection that has this id: for a connection that names another
+database by then, and for another connection under the same name, it is
+refused (`connection_changed`) and nothing is started. Such a job runs only on a
 connection whose last test that passed found that its login can change nothing,
 and whose login no database has refused since. At most two such jobs run at
 once, for the whole HX Fortress. Such a job can run for half an hour, and so
