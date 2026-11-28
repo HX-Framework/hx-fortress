@@ -1732,8 +1732,10 @@ and whose login no database has refused since. At most two such jobs run at
 once, for the whole HX Fortress. Such a job can run for half an hour, and so
 can a job that writes. Together they take all of the module's four places but
 one, so that a test or a query, which take two minutes at the most, always
-find a place. When an operator changes or removes a
-connection, what runs on it is stopped once the change is saved. A job that
+find a place. When an operator changes a connection, what
+runs on it is stopped once the change is saved. When an operator removes one,
+what runs on it is stopped as soon as its host is off the list of hosts, which
+is before the rest of the removal. A job that
 read the connection just before such a change was saved, and starts just after
 it, can still run on the connection as it was. Its answer
 names the id of the database it ran on. A job that writes makes its last check
@@ -1797,8 +1799,8 @@ An operator stops a write that runs by changing or removing its connection, or
 by changing the connection's write settings or taking them away. The program
 is then ended as a crash would end it, and the database rolls back what was
 not committed. The same write settings set again stop nothing. A change that
-is refused, or that cannot be saved, leaves the connection as it was and
-stops nothing. So does a removal that could not begin. A removal that failed part of the way has taken the connection's host
+is refused, or that cannot be saved, stops nothing, and the connection's
+record stays as it was. So does a removal that could not begin. A removal that failed part of the way has taken the connection's host
 off the list by then, so what ran on the connection is stopped. Of a write of
 one preview, the batches that were committed before the stop stay written. The
 Store keeps their record: `write.undo` takes them back, and a new preview shows
