@@ -1267,10 +1267,11 @@ answer it. So:
 - A connection that has not opened 15 s after it was dialled is dialled
   again. A start completes on whichever attempt connects.
 - When the environment names a proxy, the connection goes through it:
-  `HTTPS_PROXY` for a `wss://` address, `HTTP_PROXY` for a `ws://` one, either
-  also in lower case, except when `NO_PROXY` names the control plane's host
-  (`*`, a host, a domain that covers its subdomains, with or without a port).
-  A daemon installed as a service reads its own environment, not the shell's.
+  `HTTPS_PROXY` for a secure address (`wss`), `HTTP_PROXY` for a plain one
+  (`ws`), either also in lower case, except when `NO_PROXY` names the control
+  plane's host (`*`, a host, a domain that covers its subdomains, with or
+  without a port). A daemon installed as a service reads its own environment,
+  not the shell's.
 
 ### Session content on the connection
 
