@@ -57,10 +57,34 @@ import {
   type SessionCallMethod,
 } from "./kinds";
 import type { FortressQueryPayload, FortressQueryResultPayload } from "../protocol";
+import { proxyFor, type ProxyEnv } from "./proxy";
 
 export const SUPPORTED_PROTOCOL_VERSION = 1;
 
+// The network between this host and the control plane is the customer's, and
+// nobody chose it. Measured on real networks: a VPN closes any connection that
+// carried nothing either way for 60 s; a load balancer closes a quiet WebSocket
+// after about 100 s with no VPN at all; a NAT that forgets a connection drops
+// it without a close, so neither end hears anything; a proxy or a firewall can
+// take a connection and never answer it. So the connection keeps bytes moving,
+// notices silence, bounds its opening, and goes through the proxy the host
+// names (see ./proxy).
 const HEARTBEAT_MS = 30_000;
+/** A WebSocket ping goes out this often, between the heartbeats: a network
+ *  that closes quiet connections never finds this one quiet, and the control
+ *  plane's pong is heard sooner than the heartbeat's answer. A ping is answered
+ *  by the other side's WebSocket itself, and writes nothing there. */
+const PING_MS = 20_000;
+/** Nothing heard from the control plane for this long, a pong included, means
+ *  the link is dead: the socket is ended and dialled again. The control plane
+ *  gives up on a quiet socket after the same 75 s. Before, a link that died
+ *  without a close was taken for open until the operating system gave up on
+ *  it, about 15 minutes later. */
+const DEAD_AFTER_MS = 75_000;
+/** A socket that has not opened this long after it was dialled is given up and
+ *  dialled again: a proxy or a firewall can take the connection and never
+ *  answer. */
+const HANDSHAKE_MS = 15_000;
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
 // MC-2517 · hard ceiling for ONE tool call over the connection. An HX Fortress tool that
@@ -272,6 +296,14 @@ export interface WsCloudConnectionDeps {
    *  Use to clear the pending enrollment token and propagate identity to modules. */
   onEnrolled?: (cred: CloudCredential) => Promise<void> | void;
   heartbeatMs?: number;
+  /** The clocks that notice a dead link (see PING_MS, DEAD_AFTER_MS and
+   *  HANDSHAKE_MS). Tests shorten them. */
+  pingMs?: number;
+  deadAfterMs?: number;
+  handshakeMs?: number;
+  /** Where the proxy is read from (see ./proxy). Left out, the process's own
+   *  environment. */
+  env?: ProxyEnv;
   reconnectMinMs?: number;
   reconnectMaxMs?: number;
   /** MC-2430: serves this HX Fortress's MCP tools over the connection (the read
@@ -339,6 +371,13 @@ export class WsCloudConnection implements CloudConnection {
   private _message: string | null = null;
   private ws: WebSocket | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  /** The pings of the open socket. */
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  /** Ends the socket when the control plane has been quiet for `deadAfterMs`;
+   *  set again by everything heard from it. */
+  private deadTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Ends a socket that has not opened within `handshakeMs`. */
+  private handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private stopped = false;
   /** True while an enrollment for another organization is being refused: the
@@ -351,6 +390,9 @@ export class WsCloudConnection implements CloudConnection {
   // (the token is one-time — re-sending a consumed one would be rejected).
   private activeEnrollToken: string | null;
   private readonly heartbeatMs: number;
+  private readonly pingMs: number;
+  private readonly deadAfterMs: number;
+  private readonly handshakeMs: number;
   private readonly reconnectMinMs: number;
   private readonly reconnectMaxMs: number;
   /** FORTRESS_MAX_FRAME_BYTES, when it is set. */
@@ -365,6 +407,9 @@ export class WsCloudConnection implements CloudConnection {
     this.reconnectMinMs = deps.reconnectMinMs ?? RECONNECT_MIN_MS;
     this.reconnectMaxMs = deps.reconnectMaxMs ?? RECONNECT_MAX_MS;
     this.heartbeatMs = deps.heartbeatMs ?? HEARTBEAT_MS;
+    this.pingMs = deps.pingMs ?? PING_MS;
+    this.deadAfterMs = deps.deadAfterMs ?? DEAD_AFTER_MS;
+    this.handshakeMs = deps.handshakeMs ?? HANDSHAKE_MS;
     this.frameCapOverride = parseFrameCapOverride(process.env.FORTRESS_MAX_FRAME_BYTES);
     this.backoff = this.reconnectMinMs;
     this.activeEnrollToken = deps.enrollToken ?? null;
@@ -626,7 +671,7 @@ export class WsCloudConnection implements CloudConnection {
       settle(new Error("No control plane is set, so there is nothing to connect to"));
       return;
     }
-    const ws = new WebSocket(address);
+    const ws = openSocket(address, proxyFor(address, this.deps.env));
     this.ws = ws;
     // What is true of THIS socket. A frame is judged by the socket it came on,
     // and never by a later one.
@@ -636,7 +681,41 @@ export class WsCloudConnection implements CloudConnection {
       this.transmit(ws, frame);
     };
 
+    // Ending a socket fires its `close`, which dials again after the backoff.
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (ws.readyState !== WebSocket.CONNECTING) return;
+      this.deps.logger.error(
+        `the connection to the control plane did not open within ${seconds(this.handshakeMs)}; dialling again`,
+      );
+      ws.terminate();
+    }, this.handshakeMs);
+    const heard = (): void => {
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      if (this.deadTimer) clearTimeout(this.deadTimer);
+      this.deadTimer = setTimeout(() => {
+        this.deadTimer = null;
+        if (ws.readyState !== WebSocket.OPEN) return;
+        this.deps.logger.error(
+          `nothing was heard from the control plane in ${seconds(this.deadAfterMs)}; the connection is taken for dead and dialled again`,
+        );
+        ws.terminate();
+      }, this.deadAfterMs);
+    };
+    ws.addEventListener("pong", heard);
+
     ws.addEventListener("open", () => {
+      if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+      heard();
+      this.pingTimer = setInterval(() => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        try {
+          ws.ping();
+        } catch {
+          // The socket is closing, and its close dials again.
+        }
+      }, this.pingMs);
       this.backoff = this.reconnectMinMs;
       // A pending enrollment token only survives on disk until enrollment
       // succeeds (onEnrolled clears it), so its presence is the operator's fresh
@@ -683,6 +762,8 @@ export class WsCloudConnection implements CloudConnection {
     });
 
     ws.addEventListener("message", (event: MessageEvent) => {
+      // Any frame, even one that is dropped below, says the link is alive.
+      heard();
       // A connection that is stopped handles nothing more: it was closed, or
       // refused what the control plane sent (`fatal`, a protocol it does not
       // speak, an enrollment for another organization). A frame that arrives
@@ -771,9 +852,16 @@ export class WsCloudConnection implements CloudConnection {
       this._state = "connecting";
       const wait = this.backoff;
       this.backoff = Math.min(this.backoff * 2, this.reconnectMaxMs);
+      // Until an attempt settles the start, the next dial carries the start's
+      // own callbacks: a start whose first attempt did not connect (the
+      // control plane unreachable at boot, or an opening that hung and was
+      // ended) completes when a later attempt does. Before, it waited for
+      // good, and with it every module the start brings up.
+      const onConnect = firstSettled ? (): void => {} : onFirstConnect;
+      const onFail = firstSettled ? (): void => {} : onFirstFail;
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null;
-        void this.dial(config, () => {}, () => {});
+        void this.dial(config, onConnect, onFail);
       }, wait);
     });
 
@@ -1223,10 +1311,45 @@ export class WsCloudConnection implements CloudConnection {
     }
   }
 
+  /** Stop every clock of the current socket: its heartbeat, its pings, the
+   *  deadline of its silence and the bound on its opening. */
   private clearHeartbeat(): void {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.deadTimer) {
+      clearTimeout(this.deadTimer);
+      this.deadTimer = null;
+    }
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
   }
+}
+
+/**
+ * Bun's WebSocket, as this file uses it. The type this repository's settings
+ * give `WebSocket` is the standard one, which knows none of these: a proxy in
+ * the constructor's options, a ping, and an end with no closing handshake.
+ */
+interface BunWebSocket extends WebSocket {
+  ping(data?: string): void;
+  terminate(): void;
+}
+
+/** Open a socket to `address`, through `proxy` when there is one. */
+function openSocket(address: string, proxy: string | undefined): BunWebSocket {
+  const Socket = WebSocket as unknown as new (url: string, options?: { proxy?: string }) => BunWebSocket;
+  return proxy ? new Socket(address, { proxy }) : new Socket(address);
+}
+
+/** A duration for a log line: "75 s", or "250 ms" under a second. */
+function seconds(ms: number): string {
+  return ms >= 1000 ? `${Math.round(ms / 1000)} s` : `${ms} ms`;
 }

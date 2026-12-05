@@ -1253,6 +1253,26 @@ So an HX Fortress with Agentic Sessions off and session content off carries four
 kinds: the greeting, heartbeats, asks with their answers, and release offers
 with their results.
 
+### On the network between HX Fortress and the control plane
+
+The network is the host's, and HX Fortress does not choose it. A VPN can close
+a connection that carried nothing for 60 s, a NAT can forget a connection
+without closing it, and a proxy or a firewall can take a connection and never
+answer it. So:
+
+- HX Fortress sends a heartbeat every 30 s, and a WebSocket ping every 20 s
+  between them. The control plane's WebSocket answers a ping by itself.
+- When nothing is heard from the control plane for 75 s, a frame or a pong,
+  the connection is taken for dead: the socket is ended and dialled again.
+- A connection that has not opened 15 s after it was dialled is dialled
+  again. A start completes on whichever attempt connects.
+- When the environment names a proxy, the connection goes through it:
+  `HTTPS_PROXY` for a secure address (`wss`), `HTTP_PROXY` for a plain one
+  (`ws`), either also in lower case, except when `NO_PROXY` names the control
+  plane's host (`*`, a host, a domain that covers its subdomains, with or
+  without a port). A daemon installed as a service reads its own environment,
+  not the shell's.
+
 ### Session content on the connection
 
 Session content is the text of a session and every call that reads or writes
