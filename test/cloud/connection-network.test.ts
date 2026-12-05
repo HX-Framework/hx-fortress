@@ -6,6 +6,7 @@
 // the real clocks are seconds.
 
 import { afterEach, describe, expect, test } from "bun:test";
+import net from "node:net";
 
 import { SUPPORTED_PROTOCOL_VERSION, WsCloudConnection, type WsCloudConnectionDeps } from "../../src/cloud/connection";
 import type { CloudCredential } from "../../src/cloud/credentials";
@@ -112,6 +113,41 @@ describe("the connection to the control plane, on networks nobody chose", () => 
 
     expect(silent.connections()).toBeGreaterThanOrEqual(2);
     expect(errors.some((line) => line.includes("did not open within"))).toBe(true);
+  });
+
+  test("a start whose first opening hangs completes when a later dial connects", async () => {
+    const controlPlane = await hub();
+    // The first connection is taken and never answered; the ones after it
+    // reach the control plane.
+    let accepted = 0;
+    const sockets = new Set<net.Socket>();
+    const gate = net.createServer((client) => {
+      accepted++;
+      sockets.add(client);
+      client.on("error", () => {});
+      if (accepted === 1) return;
+      const upstream = net.connect(portOf(controlPlane.url), "127.0.0.1");
+      sockets.add(upstream);
+      upstream.on("error", () => client.destroy());
+      client.pipe(upstream);
+      upstream.pipe(client);
+    });
+    await new Promise<void>((resolve) => gate.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          for (const socket of sockets) socket.destroy();
+          gate.close(() => resolve());
+        }),
+    );
+    const { conn, open } = connection(`ws://127.0.0.1:${(gate.address() as net.AddressInfo).port}`);
+
+    // Before, the start waited on its first attempt for good.
+    await open();
+
+    expect(conn.state()).toBe("connected");
+    expect(accepted).toBeGreaterThanOrEqual(2);
+    expect(hellos(controlPlane)).toBe(1);
   });
 
   test("the connection goes through the proxy that the environment names", async () => {

@@ -852,9 +852,16 @@ export class WsCloudConnection implements CloudConnection {
       this._state = "connecting";
       const wait = this.backoff;
       this.backoff = Math.min(this.backoff * 2, this.reconnectMaxMs);
+      // Until an attempt settles the start, the next dial carries the start's
+      // own callbacks: a start whose first attempt did not connect (the
+      // control plane unreachable at boot, or an opening that hung and was
+      // ended) completes when a later attempt does. Before, it waited for
+      // good, and with it every module the start brings up.
+      const onConnect = firstSettled ? (): void => {} : onFirstConnect;
+      const onFail = firstSettled ? (): void => {} : onFirstFail;
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null;
-        void this.dial(config, () => {}, () => {});
+        void this.dial(config, onConnect, onFail);
       }, wait);
     });
 
