@@ -23,6 +23,8 @@ import { hxSessions } from "../host/postgres/schema/sessions";
 import { hxTurns } from "../host/postgres/schema/transcript";
 import { hxRepos, hxUsers } from "../host/postgres/schema/dimensions";
 import type { SessionStore } from "../modules/session-vault/store/types";
+import { maxCanonicalBytes } from "../modules/session-vault/store/limits";
+import { acquireTranscriptMemory, transcriptMemoryFor } from "../modules/session-vault/store/transcript-memory";
 import { deriveFallbackTitle, isInjectedUserTitleText } from "./derive-title";
 import { extractRealTitle } from "./real-title";
 
@@ -45,6 +47,8 @@ export interface CorrectTitlesResult {
   corrected: number;
   skippedNoRealTitle: number;
   skippedNoop: number;
+  /** Canonicals over the whole-read cap (maxCanonicalBytes), never read. */
+  skippedTooLarge: number;
   errors: number;
 }
 
@@ -67,6 +71,7 @@ export async function correctTitles(
     corrected: 0,
     skippedNoRealTitle: 0,
     skippedNoop: 0,
+    skippedTooLarge: 0,
     errors: 0,
   };
 
@@ -104,12 +109,28 @@ export async function correctTitles(
     for (const row of rows) {
       cursor = row.id;
       res.scanned += 1;
+      let releaseMemory: (() => void) | null = null;
       try {
-        const canonical = await store.readCanonicalText({
-          userId: row.externalUserId,
-          family: row.family,
-          sessionId: row.sessionId,
-        });
+        const canonicalKey = { userId: row.externalUserId, family: row.family, sessionId: row.sessionId };
+        // This read had no bound. The title scan parses every line of the whole
+        // transcript, and this pass runs after every start, so one oversized
+        // canonical could take a fresh daemon's memory with it. Size it first:
+        // over the whole-read cap it is skipped, as every other whole read skips
+        // one, and under it the read takes its share of the transcript memory
+        // budget (transcript-memory.ts). A size the store does not report is
+        // taken at the cap.
+        let size: number | null = null;
+        try {
+          size = await store.statCanonical(canonicalKey);
+        } catch {
+          // Unknown size: taken at the cap below. The read reports what is wrong.
+        }
+        if (size != null && size > maxCanonicalBytes()) {
+          res.skippedTooLarge += 1;
+          continue;
+        }
+        releaseMemory = await acquireTranscriptMemory(transcriptMemoryFor("parse", size ?? maxCanonicalBytes()));
+        const canonical = await store.readCanonicalText(canonicalKey);
         const real = extractRealTitle(canonical);
         if (!real) {
           res.skippedNoRealTitle += 1;
@@ -141,6 +162,8 @@ export async function correctTitles(
           sessionId: row.sessionId,
           family: row.family,
         });
+      } finally {
+        releaseMemory?.();
       }
     }
 

@@ -18,7 +18,8 @@ import type { HxDb } from "../host/postgres/db";
 import { hxSessions, hxUsers } from "../host/postgres/schema";
 import { classifyChunk, type ClassifiedEvent } from "../ingest/classify";
 import { maxCanonicalBytes } from "../modules/session-vault/store/limits";
-import type { SessionStore } from "../modules/session-vault/store/types";
+import { transcriptMemoryFor, withTranscriptMemory } from "../modules/session-vault/store/transcript-memory";
+import type { SessionKey, SessionStore } from "../modules/session-vault/store/types";
 import { scopePredicate, type FortressScope } from "./scope";
 
 export interface ReadEventsInput {
@@ -131,15 +132,30 @@ export async function hxSessionReadEvents(
   // first and fail-fast on an oversized session rather than OOM the fortress. A
   // stat failure isn't authoritative — fall through to the read, which classifies
   // benign-miss vs infra and fails-fast on its own.
+  let size: number | null = null;
   try {
-    const size = await store.statCanonical(key);
-    if (size !== null && size > maxCanonicalBytes()) {
-      return { events: [], total: 0, unavailable: { reason: "session_too_large" } };
-    }
+    size = await store.statCanonical(key);
   } catch {
     // ignore — the read below handles a genuinely unreachable store
   }
+  if (size !== null && size > maxCanonicalBytes()) {
+    return { events: [], total: 0, unavailable: { reason: "session_too_large" } };
+  }
 
+  // The read and the classification below hold the whole transcript in memory,
+  // so they take its share of the transcript memory budget first
+  // (transcript-memory.ts). A size the stat did not give is taken at the cap.
+  return await withTranscriptMemory(transcriptMemoryFor("parse", size ?? maxCanonicalBytes()), () =>
+    eventsFromCanonical(store, key, input),
+  );
+}
+
+/** Read `key`'s canonical whole and answer `input`'s window of its events. */
+async function eventsFromCanonical(
+  store: SessionStore,
+  key: SessionKey,
+  input: ReadEventsInput,
+): Promise<ReadEventsResult> {
   let text: string;
   try {
     text = await store.readCanonicalText(key);

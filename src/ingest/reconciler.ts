@@ -44,6 +44,7 @@ import type { HxIngestChannel } from "../host/postgres/schema/sessions";
 const RECONCILED_CHANNEL: HxIngestChannel = "reconciled";
 import { parseChunk } from "./parse";
 import { maxCanonicalBytes, maxRepairBytes } from "../modules/session-vault/store/limits";
+import { acquireTranscriptMemory, transcriptMemoryFor } from "../modules/session-vault/store/transcript-memory";
 import {
   AGENT_LANE,
   detectByteGaps,
@@ -1161,6 +1162,10 @@ export async function reconcileOrphans(
       break;
     }
     res.orphans += 1;
+    // The memory the repair holds, asked for just before its read and given back
+    // when the row is done (transcript-memory.ts). A size the store did not report
+    // is taken at the repair bound, the most the read below may hold.
+    let releaseMemory: (() => void) | null = null;
     try {
       // Re-check at ingest time so we don't redundantly rebuild a row that
       // Component C or a live upload created since the bulk gate was read
@@ -1171,6 +1176,7 @@ export async function reconcileOrphans(
         res.skippedTombstoned += 1;
         continue;
       }
+      releaseMemory = await acquireTranscriptMemory(transcriptMemoryFor("rebuild", key.bytes ?? maxRepairBytes()));
       const chunkText = await store.readCanonicalText(key);
       // Parse the WHOLE canonical once. Its record count is the completeness
       // authority for this lane — bytes only prove we reached the end of the
@@ -1562,6 +1568,8 @@ export async function reconcileOrphans(
         sessionId: key.sessionId,
         family: key.family,
       });
+    } finally {
+      releaseMemory?.();
     }
     if (delay > 0) await sleep(delay);
   }
@@ -1871,6 +1879,10 @@ async function deepVerifySweep(
       family: row.family,
       sessionId: row.sessionId,
     };
+    // Asked for once the stat has sized the read, and given back when the row is
+    // done: a count may turn into a rebuild of the same text, so it holds a
+    // rebuild's memory (transcript-memory.ts).
+    let releaseMemory: (() => void) | null = null;
     try {
       if (await isSessionDeleted(db, key.userId, key.sessionId)) {
         // Tombstoned between selection and now. Advance the cursor so it leaves
@@ -1949,6 +1961,7 @@ async function deepVerifySweep(
         continue;
       }
 
+      releaseMemory = await acquireTranscriptMemory(transcriptMemoryFor("rebuild", statBytes));
       const text = await store.readCanonicalText(key);
       const readBytes = Buffer.byteLength(text);
 
@@ -2199,6 +2212,8 @@ async function deepVerifySweep(
         family: key.family,
       });
       await stampAttempted(db, row.rowId).catch(() => {});
+    } finally {
+      releaseMemory?.();
     }
     if (delay > 0) await sleep(delay);
   }
@@ -2265,6 +2280,8 @@ async function deepVerifyLanes(
       family: row.family,
       sessionId: row.sessionId,
     };
+    // Held from the read to the row's end, as on the parent path.
+    let releaseMemory: (() => void) | null = null;
     try {
       if (await isSessionDeleted(db, commitKey.userId, row.sessionId)) {
         // Advance the cursor, never claim proof — see the parent path.
@@ -2311,6 +2328,7 @@ async function deepVerifyLanes(
         continue;
       }
 
+      releaseMemory = await acquireTranscriptMemory(transcriptMemoryFor("rebuild", statBytes));
       const text = await store.readCanonicalText(storeKey);
       const readBytes = Buffer.byteLength(text);
 
@@ -2485,6 +2503,8 @@ async function deepVerifyLanes(
         sessionId: row.sessionId, agentId: row.agentId,
       });
       await stampLaneAttempted(db, row.laneRowId).catch(() => {});
+    } finally {
+      releaseMemory?.();
     }
     if (delay > 0) await sleep(delay);
   }
