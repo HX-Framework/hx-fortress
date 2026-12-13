@@ -40,6 +40,7 @@ import type { ParkedArtifact } from "../console/artifact-replay";
 import type { HxIngestNotification } from "../host/types";
 import type { Embedder } from "../modules/embed-worker/openai";
 import type { SessionStore } from "../modules/session-vault/store/types";
+import { transcriptMemoryFor, withTranscriptMemory } from "../modules/session-vault/store/transcript-memory";
 import {
   parseSessionMetadata,
   SESSION_METADATA_ARTIFACT,
@@ -271,22 +272,25 @@ async function ingestCommitMetadata(
     // re-resolving so it lands on a post-rotation pool. This whole path runs
     // post-200 inside deferPostCommit — without the retry, a maxLifetime kill
     // here leaves a permanently unindexed chunk the guarantor cannot see (it
-    // reconciles ROW-LESS sessions only).
-    await retryOnceOnTransientDbError(async () => {
-      const db = deps.db();
-      if (!db) throw new Error("postgres_not_ready");
-      await ingestCommit(db, {
-        attribution: attributionFromClaims(claims),
-        key,
-        ingestChannel: GATEWAY_CHANNEL,
-        chunkId,
-        replace,
-        chunkText,
-        totalBytes: commit.totalBytes,
-        componentCount: commit.componentCount,
-        meta,
-      });
-    });
+    // reconciles ROW-LESS sessions only). The parse of the chunk takes its share
+    // of the transcript memory budget first (transcript-memory.ts).
+    await withTranscriptMemory(transcriptMemoryFor("parse", Buffer.byteLength(chunkText)), () =>
+      retryOnceOnTransientDbError(async () => {
+        const db = deps.db();
+        if (!db) throw new Error("postgres_not_ready");
+        await ingestCommit(db, {
+          attribution: attributionFromClaims(claims),
+          key,
+          ingestChannel: GATEWAY_CHANNEL,
+          chunkId,
+          replace,
+          chunkText,
+          totalBytes: commit.totalBytes,
+          componentCount: commit.componentCount,
+          meta,
+        });
+      }),
+    );
     // The pool served a transaction: the healer's "busy, not wedged" signal.
     reportPoolOutcome("ok");
     deps.notify?.({ userExternalId: key.userId, orgExternalId: claims.org ?? null });
@@ -317,23 +321,26 @@ async function ingestAgentCommitMetadata(
     return;
   }
   try {
-    // Same transient-class retry as the parent path (post-200, guarantor-blind).
-    await retryOnceOnTransientDbError(async () => {
-      const db = deps.db();
-      if (!db) throw new Error("postgres_not_ready");
-      await ingestAgentCommit(db, {
-        attribution: attributionFromClaims(claims),
-        key,
-        ingestChannel: GATEWAY_CHANNEL,
-        agentId,
-        chunkId,
-        replace,
-        chunkText,
-        totalBytes: commit.totalBytes,
-        componentCount: commit.componentCount,
-        meta,
-      });
-    });
+    // Same transient-class retry as the parent path (post-200, guarantor-blind),
+    // under the same share of the transcript memory budget.
+    await withTranscriptMemory(transcriptMemoryFor("parse", Buffer.byteLength(chunkText)), () =>
+      retryOnceOnTransientDbError(async () => {
+        const db = deps.db();
+        if (!db) throw new Error("postgres_not_ready");
+        await ingestAgentCommit(db, {
+          attribution: attributionFromClaims(claims),
+          key,
+          ingestChannel: GATEWAY_CHANNEL,
+          agentId,
+          chunkId,
+          replace,
+          chunkText,
+          totalBytes: commit.totalBytes,
+          componentCount: commit.componentCount,
+          meta,
+        });
+      }),
+    );
     // The pool served a transaction: the healer's "busy, not wedged" signal.
     reportPoolOutcome("ok");
     deps.notify?.({ userExternalId: key.userId, orgExternalId: claims.org ?? null });

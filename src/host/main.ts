@@ -80,6 +80,7 @@ import { runAuditForFortress } from "../console/audit-runner";
 import { holdMigration, runMigrationCommand } from "../console/migration-runner";
 import { readPgJson } from "./postgres/pg-json";
 import { buildDirectStore } from "../modules/session-vault/store";
+import { configureTranscriptMemory } from "../modules/session-vault/store/transcript-memory";
 import {
   mergeReplayedMetadata,
   parseSessionMetadata,
@@ -389,6 +390,12 @@ export async function runFortressHost(
     logger: bus.scopeFor("hx-db"),
   });
   poolOccupancyLog.start();
+
+  // One memory budget for every piece of work that holds a session's transcript
+  // in memory (transcript-memory.ts). Sized here, from
+  // FORTRESS_TRANSCRIPT_MEMORY_BYTES or half of this process's memory limit, and
+  // logged with where the number came from.
+  configureTranscriptMemory({ logger: bus.scopeFor("transcript-memory") });
 
   const vaultCreds = await readVaultCredentials();
 

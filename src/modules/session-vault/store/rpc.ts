@@ -26,7 +26,7 @@ import {
   type PgPurgeResult,
 } from "../../../ingest/delete.js";
 import { recordChunkIntent } from "../../../ingest/intents.js";
-import { dedupeGuardEnabled, judgeAppend } from "../../../ingest/dedupe-guard.js";
+import { dedupeGuardEnabled, judgeAppend, MAX_GUARD_CHUNK_BYTES } from "../../../ingest/dedupe-guard.js";
 import { AGENT_LANE } from "../../../ingest/health.js";
 import { signalReconcile } from "../../../ingest/reconcile-signal.js";
 import {
@@ -41,6 +41,11 @@ import { listSessionsForUser } from "../../../query/list-sessions.js";
 import { maxCanonicalBytes, maxTunnelResultBytes } from "./limits.js";
 import { runReindexCapped } from "./reindex-concurrency.js";
 import { stripListTitle } from "./session-metadata.js";
+import {
+  acquireTranscriptMemory,
+  TranscriptMemoryWaitAbandonedError,
+  transcriptMemoryFor,
+} from "./transcript-memory.js";
 import { storeHeavyTimeoutMs } from "../store.js";
 import { isPauseGated } from "../../../console/pause-gate.js";
 import type {
@@ -284,6 +289,10 @@ function pgRpcDeadlineMs(): number {
   return Number.isFinite(n) && n > 0 ? n : 25_000;
 }
 
+/** How long the compose dedupe guard waits for transcript memory before it
+ *  stands aside and the chunk is composed without being judged. */
+const GUARD_MEMORY_WAIT_MS = 2_000;
+
 /** Host-wired hooks for the RPC handler (main.ts → module.ts). Optional, so
  *  tests and one-shot embeddings run without them. */
 export interface VaultRpcHooks {
@@ -326,6 +335,7 @@ async function racePgPhase<T>(
   logger?: VaultRpcLogger,
   hooks?: VaultRpcHooks | null,
   onAbandoned?: (settled: Promise<void>) => void,
+  deadlineMs: number = pgRpcDeadlineMs(),
 ): Promise<T> {
   const scope = createPgCancelScope(tag, hooks?.cancelBackend);
   const phase = run(scope);
@@ -333,7 +343,7 @@ async function racePgPhase<T>(
   const deadline = new Promise<never>((_resolve, reject) => {
     fire = () => reject(DEADLINE);
   });
-  const timer = setTimeout(() => fire?.(), pgRpcDeadlineMs());
+  const timer = setTimeout(() => fire?.(), deadlineMs);
   const raced = await Promise.race([phase, deadline]).then(
     (value) => ({ settled: true as const, value }),
     (error: unknown) => ({ settled: false as const, error }),
@@ -366,6 +376,56 @@ async function racePgPhase<T>(
   // typed answer must not wait on a round trip to a possibly slow server.
   void scope.cancel();
   throw new Error(tag);
+}
+
+/** `racePgPhase` for an inline commit's index write, whose parse of the chunk
+ *  text holds `memoryBytes` (transcriptMemoryFor). The phase first waits for that
+ *  much of the transcript memory budget, then races the time the wait left of the
+ *  RPC's deadline.
+ *
+ *  The wait is outside the race on purpose. A wait for memory says nothing about
+ *  the pool, and a deadline the race reports counts against the pool's health
+ *  (reportPoolOutcome). A wait that uses the whole deadline ends with the phase's
+ *  own typed error (`tag`), which the caller already treats as "not answered in
+ *  time" and sends again; the waiter has left the queue by then, so work nobody
+ *  waits for never starts.
+ *
+ *  The memory is given back once the phase has settled, not when the RPC
+ *  answered: a phase cancelled at the deadline still holds its chunk text until
+ *  its transaction has rolled back. */
+async function raceIndexPhase<T>(
+  memoryBytes: number,
+  run: (scope: PgCancelScope) => Promise<T>,
+  tag: string,
+  logger?: VaultRpcLogger,
+  hooks?: VaultRpcHooks | null,
+): Promise<T> {
+  const deadlineMs = pgRpcDeadlineMs();
+  const started = Date.now();
+  let release: () => void;
+  try {
+    release = await acquireTranscriptMemory(memoryBytes, { signal: AbortSignal.timeout(deadlineMs) });
+  } catch (err) {
+    if (err instanceof TranscriptMemoryWaitAbandonedError) throw new Error(tag, { cause: err });
+    throw err;
+  }
+  const abandoned: { settled: Promise<void> | null } = { settled: null };
+  try {
+    return await racePgPhase(
+      run,
+      tag,
+      logger,
+      hooks,
+      (settled) => {
+        abandoned.settled = settled;
+      },
+      Math.max(1, deadlineMs - (Date.now() - started)),
+    );
+  } finally {
+    // The settlement promise never rejects (the race attached its observers).
+    if (abandoned.settled === null) release();
+    else void abandoned.settled.then(release);
+  }
 }
 
 export async function handleVaultRpc(
@@ -442,19 +502,43 @@ export async function handleVaultRpc(
       const guardDb = resolveDb();
       if (guardDb && req.replace !== true && dedupeGuardEnabled()) {
         const staged = await store.readChunkText(req.key, req.chunkId).catch(() => null);
-        if (staged !== null) {
+        // The judge parses the staged chunk (one past MAX_GUARD_CHUNK_BYTES it
+        // only measures), so it first takes that parse's share of the transcript
+        // memory budget, waiting at most GUARD_MEMORY_WAIT_MS. The guard is
+        // fail-open by design: a budget with no room in time means a plain
+        // compose, never an append held up.
+        const stagedBytes = staged === null ? 0 : Buffer.byteLength(staged);
+        const releaseGuardMemory =
+          staged === null
+            ? null
+            : await acquireTranscriptMemory(
+                transcriptMemoryFor("parse", stagedBytes <= MAX_GUARD_CHUNK_BYTES ? stagedBytes : 0),
+                { signal: AbortSignal.timeout(GUARD_MEMORY_WAIT_MS) },
+              ).catch(() => null);
+        if (staged !== null && releaseGuardMemory === null) {
+          logger?.warn("dedupe guard: no transcript memory free in time — composed without judging", {
+            sessionId: req.key.sessionId,
+            chunkId: req.chunkId,
+          });
+        }
+        if (staged !== null && releaseGuardMemory !== null) {
           const laneIdx = req.key.sessionId.indexOf(AGENT_LANE);
-          const verdict = await judgeAppend(
-            guardDb,
-            {
-              userExternalId: req.key.userId,
-              family: req.key.family,
-              sessionId: laneIdx >= 0 ? req.key.sessionId.slice(0, laneIdx) : req.key.sessionId,
-              agentExternalId:
-                laneIdx >= 0 ? req.key.sessionId.slice(laneIdx + AGENT_LANE.length) : null,
-            },
-            staged,
-          );
+          let verdict: Awaited<ReturnType<typeof judgeAppend>>;
+          try {
+            verdict = await judgeAppend(
+              guardDb,
+              {
+                userExternalId: req.key.userId,
+                family: req.key.family,
+                sessionId: laneIdx >= 0 ? req.key.sessionId.slice(0, laneIdx) : req.key.sessionId,
+                agentExternalId:
+                  laneIdx >= 0 ? req.key.sessionId.slice(laneIdx + AGENT_LANE.length) : null,
+              },
+              staged,
+            );
+          } finally {
+            releaseGuardMemory();
+          }
           if (verdict.verdict === "skip_duplicate") {
             const size = await store.statCanonical(req.key).catch(() => null);
             if (size !== null) {
@@ -586,7 +670,10 @@ export async function handleVaultRpc(
           // retry runs INSIDE the race, re-resolving so it lands on a
           // post-rotation pool. A retry-time null resolver falls into the catch
           // — the ack+signalReconcile contract holds on every failure path.
-          await racePgPhase(
+          // The parse holds memory, so the phase first takes the chunk's share of
+          // the transcript memory budget (raceIndexPhase).
+          await raceIndexPhase(
+            transcriptMemoryFor("parse", Buffer.byteLength(req.chunkText)),
             (scope) =>
               retryOnceOnTransientDbError(() => {
                 const h = resolveDb();
@@ -628,7 +715,8 @@ export async function handleVaultRpc(
       // BEFORE the PG phase: an abandoned or failed ingest must leave the intent
       // OPEN, which is the entire signal.
       await noteChunkIntent(req.key, req.chunkId, req.totalBytes);
-      await racePgPhase(
+      await raceIndexPhase(
+        transcriptMemoryFor("parse", Buffer.byteLength(req.chunkText)),
         (scope) =>
           retryOnceOnTransientDbError(() => {
             const h = resolveDb();
@@ -657,7 +745,8 @@ export async function handleVaultRpc(
       // A lane is a SEPARATE canonical with its own turns, so a dropped lane index
       // write is its own loss — and this branch recorded no intent whatsoever.
       await noteChunkIntent(req.key, req.chunkId, req.totalBytes, req.agentId);
-      await racePgPhase(
+      await raceIndexPhase(
+        transcriptMemoryFor("parse", Buffer.byteLength(req.chunkText)),
         (scope) =>
           retryOnceOnTransientDbError(() => {
             const h = resolveDb();
@@ -844,7 +933,13 @@ export async function handleVaultRpc(
       };
       return await new Promise<VaultRpcResult>((resolve, reject) => {
         void runReindexCapped(async (): Promise<void> => {
+          // The rebuild's share of the transcript memory budget, taken inside
+          // the slot and before the read, and given back with the slot. The
+          // other rebuild-sized work (the reconciler's repairs and counts) has
+          // no slot here, so the cap of rebuilds alone never bounded their sum.
+          let releaseMemory: (() => void) | null = null;
           try {
+            releaseMemory = await acquireTranscriptMemory(transcriptMemoryFor("rebuild", statBytes));
             resolve(await body());
           } catch (err) {
             reject(err instanceof Error ? err : new Error(String(err)));
@@ -855,6 +950,7 @@ export async function handleVaultRpc(
             // exactly the state guarded-db now rebuilds — its close fails the
             // loser, which settles this too.
             if (abandoned.settled !== null) await abandoned.settled;
+            releaseMemory?.();
           }
         });
       });
