@@ -7,8 +7,12 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import {
   acquireTranscriptMemory,
+  collectGarbage,
   createByteBudget,
   MEMORY_PER_TRANSCRIPT_BYTE,
+  type MemoryEvent,
+  type MemoryGauge,
+  readMemoryInUse,
   readMemoryLimit,
   resetTranscriptMemoryForTests,
   TranscriptMemoryWaitAbandonedError,
@@ -146,11 +150,199 @@ describe("createByteBudget", () => {
   });
 });
 
+/** A gauge whose memory in use the test sets, which counts its collections and
+ *  can give memory back when it collects. */
+function fakeGauge(limitBytes: number, inUse: number, freedByCollect = 0) {
+  const state = { inUse, collections: 0 };
+  const gauge: MemoryGauge = {
+    limitBytes,
+    inUse: () => state.inUse,
+    collect: () => {
+      state.collections += 1;
+      state.inUse = Math.max(0, state.inUse - freedByCollect);
+    },
+  };
+  return { gauge, state };
+}
+
+describe("createByteBudget with a memory gauge", () => {
+  // A line of 850: 0.85 of a limit of 1,000.
+  const LIMIT = 1_000;
+
+  it("collects garbage when work that held a large share gives it back, before the next starts", async () => {
+    const { gauge, state } = fakeGauge(LIMIT, 100);
+    const budget = createByteBudget(100, { gauge, collectAfterBytes: 50 });
+    const big = await budget.acquire(60);
+    const next = budget.acquire(60); // waits: 60 + 60 > 100
+    expect(await settled(next)).toBe(false);
+    big();
+    // The collection runs after the code that gave the share back, and nothing
+    // is granted before it.
+    expect(state.collections).toBe(0);
+    (await next)();
+    expect(state.collections).toBe(1);
+  });
+
+  it("a request that arrives while that collection is due waits for it", async () => {
+    const { gauge, state } = fakeGauge(LIMIT, 100);
+    const budget = createByteBudget(100, { gauge, collectAfterBytes: 50 });
+    const big = await budget.acquire(60);
+    big();
+    const after = budget.acquire(10); // nothing held, but a collection is due
+    expect(state.collections).toBe(0);
+    (await after)();
+    expect(state.collections).toBe(1);
+  });
+
+  it("a small share given back collects nothing and admits the next at once", async () => {
+    const { gauge, state } = fakeGauge(LIMIT, 100);
+    const budget = createByteBudget(100, { gauge, collectAfterBytes: 50 });
+    const small = await budget.acquire(40);
+    const fill = await budget.acquire(60);
+    const next = budget.acquire(40);
+    small();
+    (await next)();
+    fill();
+    expect(state.collections).toBe(0);
+  });
+
+  it("holds the queue while the memory in use leaves no room, collecting first, and tells it once", async () => {
+    const { gauge, state } = fakeGauge(LIMIT, 700);
+    const events: MemoryEvent[] = [];
+    const budget = createByteBudget(10_000, {
+      gauge,
+      recheckMs: 5,
+      minCollectIntervalMs: 0,
+      onMemory: (e) => events.push(e),
+    });
+    const held = await budget.acquire(100); // 700 + 100 <= 850
+    const blocked = budget.acquire(200); // 700 + 200 > 850, and other work holds some
+    expect(await settled(blocked)).toBe(false);
+    expect(state.collections).toBeGreaterThan(0); // it collected before waiting
+    await new Promise((r) => setTimeout(r, 30)); // several rechecks
+    expect(await settled(blocked)).toBe(false);
+    expect(events).toEqual([
+      { kind: "waiting for memory", askedBytes: 200, heldBytes: 100, inUseBytes: 700, limitBytes: LIMIT, waiting: 1 },
+    ]);
+    // Memory comes back without any share being given back: the recheck sees it.
+    state.inUse = 500;
+    (await blocked)();
+    held();
+  });
+
+  it("a collection that frees enough lets the work start at once", async () => {
+    const { gauge, state } = fakeGauge(LIMIT, 800, 300);
+    const budget = createByteBudget(10_000, { gauge, minCollectIntervalMs: 0 });
+    const held = await budget.acquire(10);
+    const next = await budget.acquire(200); // 800 + 200 > 850; collect → 500 + 200 fits
+    expect(state.collections).toBe(1);
+    next();
+    held();
+  });
+
+  it("collects for the queue at most once per interval", async () => {
+    let now = 0;
+    const { gauge, state } = fakeGauge(LIMIT, 900);
+    const budget = createByteBudget(10_000, { gauge, recheckMs: 2, minCollectIntervalMs: 1_000, now: () => now });
+    const held = await budget.acquire(10);
+    const blocked = budget.acquire(100);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(state.collections).toBe(1);
+    now = 1_000;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(state.collections).toBe(2);
+    state.inUse = 0;
+    (await blocked)();
+    held();
+  });
+
+  it("lets work start alone after a collection when nothing else holds any, and tells so", async () => {
+    const { gauge, state } = fakeGauge(LIMIT, 950);
+    const events: MemoryEvent[] = [];
+    const budget = createByteBudget(10_000, { gauge, minCollectIntervalMs: 0, onMemory: (e) => events.push(e) });
+    const release = await budget.acquire(300);
+    expect(state.collections).toBe(1);
+    expect(events).toEqual([{ kind: "started alone over the line", askedBytes: 300, inUseBytes: 950, limitBytes: LIMIT }]);
+    release();
+  });
+
+  it("a waiter that gives up while memory holds the queue leaves it", async () => {
+    const { gauge } = fakeGauge(LIMIT, 900);
+    const budget = createByteBudget(10_000, { gauge, recheckMs: 5 });
+    const held = await budget.acquire(10);
+    const gaveUp = new AbortController();
+    const blocked = budget.acquire(100, { signal: gaveUp.signal });
+    gaveUp.abort();
+    await expect(blocked).rejects.toBeInstanceOf(TranscriptMemoryWaitAbandonedError);
+    expect(budget.waiting()).toBe(0);
+    held();
+  });
+
+  it("a request of nothing never waits for memory", async () => {
+    const { gauge } = fakeGauge(LIMIT, 2_000);
+    const budget = createByteBudget(10_000, { gauge });
+    const held = await budget.acquire(10);
+    (await budget.acquire(0))();
+    held();
+  });
+});
+
+describe("readMemoryInUse", () => {
+  const limit = { bytes: 4_000, source: "container memory limit" as const };
+  const rss = () => 123;
+
+  it("is a container's cgroup v2 use less its inactive file cache", () => {
+    const read = (v: string) => {
+      if (v === "v2") return { current: 3_000, inactiveFile: 400 };
+      throw new Error("ENOENT");
+    };
+    expect(readMemoryInUse(limit, read, rss)).toBe(2_600);
+  });
+
+  it("reads cgroup v1 only when v1 gave the limit", () => {
+    const read = (v: string) => {
+      if (v === "v1") return { current: 2_000, inactiveFile: 500 };
+      throw new Error("ENOENT");
+    };
+    expect(readMemoryInUse(limit, read, rss)).toBe(1_500);
+    // v1's root reports the whole machine: never read it for a limit from elsewhere.
+    expect(readMemoryInUse({ bytes: 4_000, source: "machine memory" }, read, rss)).toBe(123);
+    expect(readMemoryInUse({ bytes: 4_000, source: "FORTRESS_MEMORY_LIMIT_BYTES" }, read, rss)).toBe(123);
+  });
+
+  it("reads cgroup v2 whatever gave the limit, since only a container's own cgroup has the file", () => {
+    const read = (v: string) => {
+      if (v === "v2") return { current: 1_000, inactiveFile: 0 };
+      throw new Error("ENOENT");
+    };
+    expect(readMemoryInUse({ bytes: 4_000, source: "FORTRESS_MEMORY_LIMIT_BYTES" }, read, rss)).toBe(1_000);
+  });
+
+  it("is the process's resident memory where no cgroup file can be read", () => {
+    const read = () => {
+      throw new Error("ENOENT");
+    };
+    expect(readMemoryInUse(limit, read, rss)).toBe(123);
+  });
+
+  it("is never negative, and ignores an unreadable cache figure", () => {
+    expect(readMemoryInUse(limit, () => ({ current: 100, inactiveFile: 500 }), rss)).toBe(0);
+    expect(readMemoryInUse(limit, () => ({ current: 100, inactiveFile: Number.NaN }), rss)).toBe(100);
+  });
+});
+
+describe("collectGarbage", () => {
+  it("runs a collection where the runtime has one", () => {
+    expect(() => collectGarbage()).not.toThrow();
+  });
+});
+
 describe("transcriptMemoryFor", () => {
-  it("weighs a parse at 8 and a rebuild at 12 times the transcript, as measured", () => {
-    expect(MEMORY_PER_TRANSCRIPT_BYTE).toEqual({ parse: 8, rebuild: 12 });
+  it("weighs a parse at 8, a rebuild at 12 and a tail-first repair at 18 times the transcript, as measured", () => {
+    expect(MEMORY_PER_TRANSCRIPT_BYTE).toEqual({ parse: 8, rebuild: 12, repair: 18 });
     expect(transcriptMemoryFor("parse", 1_000)).toBe(8_000);
     expect(transcriptMemoryFor("rebuild", 128 * 1024 * 1024)).toBe(12 * 128 * 1024 * 1024);
+    expect(transcriptMemoryFor("repair", 1_000)).toBe(18_000);
   });
 
   it("weighs an unknown or empty size as nothing", () => {
@@ -184,6 +376,18 @@ describe("readMemoryLimit", () => {
       throw new Error("ENOENT");
     }, 8 * GiB);
     expect(limit).toEqual({ bytes: 8 * GiB, source: "machine memory" });
+  });
+
+  it("takes FORTRESS_MEMORY_LIMIT_BYTES over anything it can read", () => {
+    const limit = readMemoryLimit(() => `${2 * GiB}`, 16 * GiB, { FORTRESS_MEMORY_LIMIT_BYTES: String(4 * GiB) });
+    expect(limit).toEqual({ bytes: 4 * GiB, source: "FORTRESS_MEMORY_LIMIT_BYTES" });
+  });
+
+  it("ignores a blank, zero or non-numeric FORTRESS_MEMORY_LIMIT_BYTES", () => {
+    for (const bad of ["", " ", "0", "-1", "lots"]) {
+      const limit = readMemoryLimit(() => `${2 * GiB}`, 16 * GiB, { FORTRESS_MEMORY_LIMIT_BYTES: bad });
+      expect(limit).toEqual({ bytes: 2 * GiB, source: "container memory limit" });
+    }
   });
 });
 
