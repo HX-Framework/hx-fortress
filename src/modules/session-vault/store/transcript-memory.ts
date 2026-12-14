@@ -101,6 +101,10 @@ export interface ByteBudget {
   used(): number;
   /** Requests waiting right now. */
   waiting(): number;
+  /** Read the memory in use now: collect garbage when it is above the pressure
+   *  line (at most once per `minPressureCollectIntervalMs`), and let waiting work
+   *  start if there is room. Nothing without a gauge. */
+  watchMemory(): void;
   readonly capacity: number;
 }
 
@@ -124,6 +128,16 @@ const MEMORY_RECHECK_MS = 1_000;
  *  collection can free does not turn into a collection a second. A share given
  *  back always collects (COLLECT_AFTER_BYTES). */
 const MIN_COLLECT_INTERVAL_MS = 1_000;
+
+/** Above this part of the memory limit, garbage is collected whether or not any
+ *  work asks for memory (`watchMemory`). Memory also grows between grants: under
+ *  load on one CPU, a host's heap held 2.5 GiB while the budget held 89 MB, and
+ *  one full collection took it back to 0.9 GiB. */
+export const MEMORY_PRESSURE_FRACTION = 0.75;
+
+/** `watchMemory` collects at most this often, so memory that no collection can
+ *  free costs a collection every few seconds, not more. */
+const MIN_PRESSURE_COLLECT_INTERVAL_MS = 5_000;
 
 /** The memory the process really uses, against its limit. */
 export interface MemoryGauge {
@@ -164,6 +178,8 @@ export interface ByteBudgetOptions {
   roomFraction?: number;
   recheckMs?: number;
   minCollectIntervalMs?: number;
+  pressureFraction?: number;
+  minPressureCollectIntervalMs?: number;
   now?: () => number;
   onMemory?: (event: MemoryEvent) => void;
 }
@@ -192,6 +208,8 @@ export function createByteBudget(capacity: number, options: ByteBudgetOptions = 
   const roomFraction = options.roomFraction ?? MEMORY_ROOM_FRACTION;
   const recheckMs = options.recheckMs ?? MEMORY_RECHECK_MS;
   const minCollectGapMs = options.minCollectIntervalMs ?? MIN_COLLECT_INTERVAL_MS;
+  const pressureFraction = options.pressureFraction ?? MEMORY_PRESSURE_FRACTION;
+  const minPressureGapMs = options.minPressureCollectIntervalMs ?? MIN_PRESSURE_COLLECT_INTERVAL_MS;
   const now = options.now ?? Date.now;
   const onMemory = options.onMemory ?? null;
   let used = 0;
@@ -312,6 +330,12 @@ export function createByteBudget(capacity: number, options: ByteBudgetOptions = 
     capacity: cap,
     used: () => used,
     waiting: () => queue.length,
+    watchMemory() {
+      if (gauge === null) return;
+      const over = gauge.inUse() > gauge.limitBytes * pressureFraction;
+      if (over && now() - lastCollectAt >= minPressureGapMs) collect();
+      drain();
+    },
     acquire(bytes, options = {}) {
       const asked = Number.isFinite(bytes) && bytes > 0 ? Math.ceil(bytes) : 0;
       const { signal } = options;
@@ -494,11 +518,16 @@ const MEMORY_LOG_INTERVAL_MS = 60_000;
 /** A "started alone over the line" event is logged at most this often. */
 const OVER_LINE_LOG_INTERVAL_MS = 60_000;
 
+/** How often the process's budget reads the memory in use with no work asking
+ *  (`ByteBudget.watchMemory`). */
+const MEMORY_WATCH_INTERVAL_MS = 2_000;
+
 let budget: ByteBudget | null = null;
 let gauge: MemoryGauge | null = null;
 let gaugeLimit: MemoryLimit | null = null;
 let budgetLogger: ScopedLogger | null = null;
 let memoryLog: ReturnType<typeof setInterval> | null = null;
+let memoryWatch: ReturnType<typeof setInterval> | null = null;
 let overLineLoggedAt = Number.NEGATIVE_INFINITY;
 
 function logMemoryEvent(event: MemoryEvent): void {
@@ -534,7 +563,8 @@ function processBudget(): ByteBudget {
 /** Size the process's budget now and log its size, so the log says what this
  *  process allows and where the number came from. Called once at boot; work that
  *  starts before it sizes the budget lazily, the same way. From then on the
- *  memory in use is logged once a minute. */
+ *  budget reads the memory in use every 2 s (`watchMemory`), and the memory in
+ *  use is logged once a minute. */
 export function configureTranscriptMemory(options: { logger?: ScopedLogger } = {}): TranscriptMemoryBudget {
   const size = transcriptMemoryBudget();
   budgetLogger = options.logger ?? null;
@@ -549,6 +579,10 @@ export function configureTranscriptMemory(options: { logger?: ScopedLogger } = {
     memoryInUseBytes: g.inUse(),
     roomFraction: MEMORY_ROOM_FRACTION,
   });
+  if (memoryWatch === null) {
+    memoryWatch = setInterval(() => b.watchMemory(), MEMORY_WATCH_INTERVAL_MS);
+    (memoryWatch as { unref?: () => void }).unref?.();
+  }
   if (memoryLog === null && budgetLogger !== null) {
     memoryLog = setInterval(() => {
       const heap = process.memoryUsage();
@@ -619,5 +653,7 @@ export function resetTranscriptMemoryForTests(): void {
   budgetLogger = null;
   if (memoryLog !== null) clearInterval(memoryLog);
   memoryLog = null;
+  if (memoryWatch !== null) clearInterval(memoryWatch);
+  memoryWatch = null;
   overLineLoggedAt = Number.NEGATIVE_INFINITY;
 }

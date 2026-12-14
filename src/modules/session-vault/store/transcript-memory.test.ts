@@ -278,6 +278,41 @@ describe("createByteBudget with a memory gauge", () => {
     held();
   });
 
+  it("watching memory collects above the pressure line, at most once per interval", () => {
+    let now = 0;
+    const { gauge, state } = fakeGauge(LIMIT, 800); // above 0.75 of 1,000
+    const budget = createByteBudget(10_000, { gauge, minPressureCollectIntervalMs: 5_000, now: () => now });
+    budget.watchMemory();
+    expect(state.collections).toBe(1);
+    now = 2_000;
+    budget.watchMemory();
+    expect(state.collections).toBe(1); // too soon
+    now = 5_000;
+    budget.watchMemory();
+    expect(state.collections).toBe(2);
+    state.inUse = 700; // under the line: nothing to do
+    now = 20_000;
+    budget.watchMemory();
+    expect(state.collections).toBe(2);
+  });
+
+  it("watching memory lets work waiting for memory start once there is room", async () => {
+    const { gauge, state } = fakeGauge(LIMIT, 900);
+    const budget = createByteBudget(10_000, { gauge, recheckMs: 60_000 }); // no recheck in this test
+    const held = await budget.acquire(10);
+    const blocked = budget.acquire(100);
+    expect(await settled(blocked)).toBe(false);
+    state.inUse = 400;
+    budget.watchMemory();
+    (await blocked)();
+    held();
+  });
+
+  it("watching memory does nothing without a gauge", () => {
+    const budget = createByteBudget(100);
+    expect(() => budget.watchMemory()).not.toThrow();
+  });
+
   it("a request of nothing never waits for memory", async () => {
     const { gauge } = fakeGauge(LIMIT, 2_000);
     const budget = createByteBudget(10_000, { gauge });

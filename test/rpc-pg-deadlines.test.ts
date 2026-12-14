@@ -354,14 +354,24 @@ describe("the reindex limiter keeps its slot until a cancelled rebuild has settl
       expect(txCalls).toBe(1);
       // Second rebuild: queued behind the slot the first still holds.
       const second = handleVaultRpc(store, reindexReq("c2"), () => db);
+      const secondAnswer = second.then(
+        () => "answered",
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      );
       await new Promise((r) => setTimeout(r, 120)); // twice the deadline
       expect(txCalls).toBe(1); // its DB phase has NOT started — the slot is held
       gates[0]!(); // the first loser's transaction finally unwinds
+      // The second waited for its slot past the deadline, so its caller has
+      // stopped waiting: it is answered the deadline's error and never runs.
+      expect(await secondAnswer).toBe("db_unavailable:reindex_canonical");
+      expect(txCalls).toBe(1);
+      // A rebuild that arrives now finds the slot free and runs.
+      const third = handleVaultRpc(store, reindexReq("c3"), () => db);
       await until(() => txCalls === 2);
-      expect(txCalls).toBe(2); // …and only then does the second run
+      expect(txCalls).toBe(2);
       await until(() => gates.length === 2);
       gates[1]!();
-      const res = await second;
+      const res = await third;
       expect(res.method).toBe("reindexCanonical");
     } finally {
       delete process.env.FORTRESS_REINDEX_MAX_CONCURRENCY;
