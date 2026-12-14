@@ -1176,7 +1176,12 @@ export async function reconcileOrphans(
         res.skippedTombstoned += 1;
         continue;
       }
-      releaseMemory = await acquireTranscriptMemory(transcriptMemoryFor("rebuild", key.bytes ?? maxRepairBytes()));
+      // A stale parent with an indexed prefix may first try the tail append and
+      // then rebuild in full: that path holds more than a rebuild (`repair`).
+      const mayTryTail = (opts.repairTails ?? true) && staleRepair && alreadyIndexedBytes > 0 && laneIdx < 0;
+      releaseMemory = await acquireTranscriptMemory(
+        transcriptMemoryFor(mayTryTail ? "repair" : "rebuild", key.bytes ?? maxRepairBytes()),
+      );
       const chunkText = await store.readCanonicalText(key);
       // Parse the WHOLE canonical once. Its record count is the completeness
       // authority for this lane — bytes only prove we reached the end of the

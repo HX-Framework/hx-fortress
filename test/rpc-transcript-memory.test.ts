@@ -16,7 +16,7 @@ import type { HxDb } from "../src/host/postgres/db";
 import { setPoolOutcomeObserver, type PoolOutcome } from "../src/host/postgres/pool-signal";
 import type { IngestAttribution } from "../src/ingest/ingest";
 import { resetReindexLimiterForTests } from "../src/modules/session-vault/store/reindex-concurrency";
-import { handleVaultRpc } from "../src/modules/session-vault/store/rpc";
+import { handleVaultRpc, resetStaleReindexLogForTests } from "../src/modules/session-vault/store/rpc";
 import {
   acquireTranscriptMemory,
   resetTranscriptMemoryForTests,
@@ -149,6 +149,8 @@ describe("an inline commit takes its chunk's share of the budget first", () => {
 
 describe("a rebuild takes its share before it reads the canonical", () => {
   test("it waits for room, then reads", async () => {
+    // Its caller still waits: the wait below is well inside the deadline.
+    process.env.FORTRESS_DB_RPC_DEADLINE_MS = "2000";
     resetReindexLimiterForTests();
     let reads = 0;
     const store = {
@@ -183,6 +185,85 @@ describe("a rebuild takes its share before it reads the canonical", () => {
       expect(await budgetIsFree()).toBe(true);
     } finally {
       hold();
+      resetReindexLimiterForTests();
+    }
+  });
+});
+
+describe("a rebuild whose caller has stopped waiting is not run", () => {
+  const rebuildReq = (chunkId: string) => ({
+    method: "reindexCanonical" as const,
+    key: KEY,
+    chunkId,
+    replace: true,
+    componentCount: 1,
+    meta: null,
+    attribution: ATTR,
+  });
+
+  test("one still waiting for its memory at the deadline answers the deadline's error and never reads", async () => {
+    resetReindexLimiterForTests();
+    resetStaleReindexLogForTests();
+    let reads = 0;
+    const store = {
+      statCanonical: async () => Buffer.byteLength(record),
+      readCanonicalText: async () => {
+        reads += 1;
+        return record;
+      },
+    } as unknown as SessionStore;
+    const { db, transactions } = countingDb();
+    const warnings: string[] = [];
+    const logger = { warn: (m: string) => warnings.push(m) } as never;
+    const hold = await acquireTranscriptMemory(BUDGET);
+    try {
+      await expect(handleVaultRpc(store, rebuildReq("r-mem"), () => db, undefined, null, logger)).rejects.toThrow(
+        "db_unavailable:reindex_canonical",
+      );
+      expect(reads).toBe(0);
+      expect(transactions()).toBe(0);
+      expect(warnings).toEqual(["reindexCanonical: rebuilds not run — their caller had stopped waiting"]);
+    } finally {
+      hold();
+      resetReindexLimiterForTests();
+    }
+    // It left the memory queue: the whole budget is free again.
+    expect(await budgetIsFree()).toBe(true);
+  });
+
+  test("one that waited for its slot past the deadline is not run", async () => {
+    process.env.FORTRESS_REINDEX_MAX_CONCURRENCY = "1";
+    resetReindexLimiterForTests();
+    resetStaleReindexLogForTests();
+    let reads = 0;
+    let releaseFirst: () => void = () => {};
+    const firstHeld = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const store = {
+      statCanonical: async () => Buffer.byteLength(record),
+      readCanonicalText: async () => {
+        reads += 1;
+        if (reads === 1) await firstHeld; // the first rebuild keeps the one slot
+        return record;
+      },
+    } as unknown as SessionStore;
+    const { db } = countingDb();
+    try {
+      const first = handleVaultRpc(store, rebuildReq("r-first"), () => db);
+      const second = handleVaultRpc(store, rebuildReq("r-second"), () => db);
+      const secondDone = second.then(
+        () => "answered",
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      );
+      await new Promise((r) => setTimeout(r, 100)); // past the 60 ms deadline
+      releaseFirst();
+      await first;
+      expect(await secondDone).toBe("db_unavailable:reindex_canonical");
+      expect(reads).toBe(1); // only the first read its canonical
+    } finally {
+      releaseFirst();
+      delete process.env.FORTRESS_REINDEX_MAX_CONCURRENCY;
       resetReindexLimiterForTests();
     }
   });

@@ -293,6 +293,41 @@ function pgRpcDeadlineMs(): number {
  *  stands aside and the chunk is composed without being judged. */
 const GUARD_MEMORY_WAIT_MS = 2_000;
 
+/** How long a `reindexCanonical` may wait for its rebuild slot and its memory
+ *  before it starts: the PG deadline, because its caller stops waiting a little
+ *  after that (the cloud tunnel abandons an RPC at 30 s). */
+function reindexWaitLimitMs(): number {
+  return pgRpcDeadlineMs();
+}
+
+/** Rebuilds not run because their caller had stopped waiting, logged as one line
+ *  a minute at most: when the cloud sends far more rebuilds than one slot can
+ *  run, this happens to most of them until the backlog is gone. */
+const STALE_REINDEX_LOG_INTERVAL_MS = 60_000;
+let staleReindexes = { count: 0, longestWaitMs: 0, loggedAt: Number.NEGATIVE_INFINITY };
+
+/** The error a rebuild whose caller stopped waiting answers: the deadline's own,
+ *  which the caller already treats as "not answered in time" and sends again. */
+function staleReindex(waitedMs: number, logger?: VaultRpcLogger): Error {
+  staleReindexes.count += 1;
+  staleReindexes.longestWaitMs = Math.max(staleReindexes.longestWaitMs, waitedMs);
+  const at = Date.now();
+  if (at - staleReindexes.loggedAt >= STALE_REINDEX_LOG_INTERVAL_MS) {
+    logger?.warn("reindexCanonical: rebuilds not run — their caller had stopped waiting", {
+      rebuilds: staleReindexes.count,
+      longestWaitMs: staleReindexes.longestWaitMs,
+      waitLimitMs: reindexWaitLimitMs(),
+    });
+    staleReindexes = { count: 0, longestWaitMs: 0, loggedAt: at };
+  }
+  return new Error("db_unavailable:reindex_canonical");
+}
+
+/** Test seam: forget the rebuilds not run so far. */
+export function resetStaleReindexLogForTests(): void {
+  staleReindexes = { count: 0, longestWaitMs: 0, loggedAt: Number.NEGATIVE_INFINITY };
+}
+
 /** Host-wired hooks for the RPC handler (main.ts → module.ts). Optional, so
  *  tests and one-shot embeddings run without them. */
 export interface VaultRpcHooks {
@@ -780,6 +815,7 @@ export async function handleVaultRpc(
       // bare store download, and awaiting it inside `ingestCommit`'s txn would
       // hold the checked-out connection idle-in-transaction for the whole
       // download — the exact hold class LETAIR-301 fights.
+      const arrivedAt = Date.now();
       const agentId = req.agentId != null && req.agentId !== "" ? req.agentId : null;
       // Read the RIGHT canonical: the parent's key, or the agent LANE's OWN object
       // `<sessionId>:a:<agentId>` — never the parent's. `req.key.sessionId` is the
@@ -939,7 +975,27 @@ export async function handleVaultRpc(
           // no slot here, so the cap of rebuilds alone never bounded their sum.
           let releaseMemory: (() => void) | null = null;
           try {
-            releaseMemory = await acquireTranscriptMemory(transcriptMemoryFor("rebuild", statBytes));
+            // A rebuild whose caller has stopped waiting is not run. The caller
+            // abandons the RPC a little after the PG deadline, and a rebuild that
+            // starts after that is answered to nobody: the caller has already
+            // counted it as not answered in time and will send it again. Its
+            // read and parse are the largest memory this process takes: on one
+            // host, 4,713 of the 6,004 rebuilds it answered in a day had waited
+            // past their caller, the longest 7.9 hours, and they ran back to back
+            // all day. It answers the deadline's own error instead, which the
+            // caller already sends again later.
+            const left = reindexWaitLimitMs() - (Date.now() - arrivedAt);
+            if (left <= 0) throw staleReindex(Date.now() - arrivedAt, logger);
+            try {
+              releaseMemory = await acquireTranscriptMemory(transcriptMemoryFor("rebuild", statBytes), {
+                signal: AbortSignal.timeout(left),
+              });
+            } catch (err) {
+              if (err instanceof TranscriptMemoryWaitAbandonedError) {
+                throw staleReindex(Date.now() - arrivedAt, logger);
+              }
+              throw err;
+            }
             resolve(await body());
           } catch (err) {
             reject(err instanceof Error ? err : new Error(String(err)));
