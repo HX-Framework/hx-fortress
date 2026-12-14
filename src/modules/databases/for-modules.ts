@@ -81,10 +81,20 @@ export interface StoreJobTarget {
  * in with a connection's write login. Only this module's own asks
  * `write.start` and `write.undo` do, each with the control plane's grant for
  * exactly that write (writes.ts).
+ *
+ * `connectionId` is the id the caller has for the connection: from a
+ * `ConnectionView` it read, or from an earlier job's outcome. With it, the job
+ * starts only on the connection that has this id on the reading of this
+ * module's record that the job runs on. A connection that names another
+ * database by then, and another connection under the same name, is refused
+ * with `connection_changed`, and nothing is started. A caller that keeps
+ * something under a connection's id passes that id with every job: an operator
+ * may have changed the connection since the caller read it, and what a job
+ * reads from one database must not be kept under another database's id.
  */
 export type ModuleJob =
-  | { kind: "pull"; store: StoreJobTarget }
-  | { kind: "compare"; store: StoreJobTarget };
+  | { kind: "pull"; store: StoreJobTarget; connectionId?: string }
+  | { kind: "compare"; store: StoreJobTarget; connectionId?: string };
 
 /**
  * What a pull did for one table, as counts. The rows went to the store.
@@ -145,7 +155,9 @@ export type ModuleJobFailure =
   /** The module's own record of connections cannot be read. */
   | "state_unreadable"
   /** An operator changed or removed the connection while the job ran, and the
-   *  job was stopped. */
+   *  job was stopped. Or the job named a connection's id, and the connection
+   *  has another id now: nothing was started then, and the refusal has no
+   *  `jobId`. */
   | "connection_changed"
   /** The caller's own signal stopped the job, or the module was stopping. The
    *  caller's signal says which. */

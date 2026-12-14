@@ -1294,9 +1294,12 @@ export function createDatabasesModule(deps: DatabasesModuleDeps): DatabasesModul
       const by: unknown = (caller as CallingContext | null)?.moduleId;
       const store = (job as ModuleJob | null)?.store;
       const kind: unknown = (job as ModuleJob | null)?.kind;
+      // The id the caller has for the connection, when it names one.
+      const wanted: unknown = (job as ModuleJob | null)?.connectionId;
       if (
         (kind !== "pull" && kind !== "compare") ||
         !isModuleId(by) ||
+        (wanted !== undefined && !isToken(wanted)) ||
         typeof name !== "string" ||
         typeof store !== "object" ||
         store === null ||
@@ -1316,6 +1319,12 @@ export function createDatabasesModule(deps: DatabasesModuleDeps): DatabasesModul
       }
       const connection = findConnection(held, name);
       if (!connection) return refused("connection_unknown");
+      // The caller says which database it means by the connection's id. On
+      // this reading the connection has another id: it names another database
+      // now, or it is another connection under the name. Nothing is started
+      // on it. This comes before the rules below: they are about a connection
+      // the caller did not mean.
+      if (wanted !== undefined && idForModules(connection) !== wanted) return refused("connection_changed");
       // The same rules as for a query: nothing runs with a login that a test
       // did not find to be one that can only read, and nothing signs in with a
       // login that a database refused.
