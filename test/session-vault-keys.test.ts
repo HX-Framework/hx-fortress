@@ -61,6 +61,7 @@ describe("session object-key builders", () => {
     expect(artifactObject(OK, "session.json")).toContain("/session.json");
     expect(artifactObject(OK, "tasks.json")).toContain("/tasks.json");
     expect(artifactObject(OK, "plan.json")).toContain("/plan.json");
+    expect(artifactObject(OK, "code.json")).toContain("/code.json");
   });
 
   test("admits the workbench workflow-<runId>.json artifact via a strict pattern", () => {

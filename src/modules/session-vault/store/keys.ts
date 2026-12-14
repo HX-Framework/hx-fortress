@@ -92,8 +92,10 @@ export function parseCanonicalKey(objectName: string): SessionKey | null {
 
 // Only these sidecar artifacts may be written/read by name — the `name` on the
 // artifact RPC / gateway route is caller-controlled, so an allowlist prevents it
-// naming ".staging/…", "log.jsonl", or a traversal path.
-const ARTIFACT_ALLOWLIST = new Set(["session.json", "tasks.json", "plan.json"]);
+// naming ".staging/…", "log.jsonl", or a traversal path. `code.json` is a
+// session's code checkpoint (hx2 78.2.0): its commits no remote has and its
+// working tree, as a git bundle, kept beside the transcript under the same rules.
+const ARTIFACT_ALLOWLIST = new Set(["session.json", "tasks.json", "plan.json", "code.json"]);
 
 // The workbench also writes/reads a per-run workflow artifact named
 // `workflow-<runId>.json` (workflowArtifactName). runId varies per run, so a fixed
