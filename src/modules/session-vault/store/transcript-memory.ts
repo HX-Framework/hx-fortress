@@ -22,24 +22,26 @@
 // its size and never waits forever. What keeps one piece of work from being too
 // big for the machine on its own is the read caps in limits.ts, as before.
 //
-// Giving the bytes back does not give the memory back. What finished work
-// allocated stays in the process as garbage until the collector runs, and Bun's
-// collector ran too late for this load. Measured with Bun 1.3.14 and a real
-// Postgres: six rebuilds of 64 to 128 MiB transcripts run one after another, each
-// alone and each holding at most 1.5 GiB of the budget, took the process from
-// 1.5 GiB after the first to 2.8, 3.5 and 4.0 GiB, its JavaScript heap holding
-// 1.4 to 2.0 GiB of earlier rebuilds' garbage. A host with a 4 GiB limit that
-// worked through rebuilds back to back was killed (exit 137) while the budget
-// held 1.5 GiB. Collecting garbage after each such piece of work kept the same
-// sequence under 2.7 GiB, at 3 to 11 ms a collection. So the budget now also:
+// The shares are estimates, and the kernel counts the memory the process really
+// uses. A host with a 4 GiB limit and one CPU was killed (exit 137) 11 times in
+// seven hours while this budget held no more than its 2 GiB. What fell between
+// the two: memory that finished work gave back to the budget but not yet to the
+// system (under load the process kept 2.0 to 2.5 GiB with almost nothing held,
+// and new work started on top of it); the guarantor's tail-first repair, which
+// held 17.6 times its transcript while asking for 12 (now `repair`); and work on
+// its way in, which asks for nothing until it parses. Reproduced on Linux with
+// that host's limits, Bun 1.3.14, real transcripts and a real Postgres, under
+// rebuilds, repairs and inline commits at once: the memory the kernel could not
+// take back peaked at 3.6 GiB of the 4. So the budget now also:
 //
-//   - collects garbage after work that held COLLECT_AFTER_BYTES or more gives its
-//     bytes back, before the next piece of work starts;
 //   - looks at the memory the process really uses (`MemoryGauge`) before it lets
 //     work start, and holds the queue while that memory plus the work's share
 //     would pass MEMORY_ROOM_FRACTION of the memory limit, collecting garbage
 //     first. Work that would run alone starts after the collection whatever the
-//     reading, as before, and the log says so.
+//     reading, as before, and the log says so;
+//   - collects garbage when work that held COLLECT_AFTER_BYTES or more gives its
+//     share back, before the next piece of work starts (3 to 24 ms after a
+//     126 MiB rebuild).
 
 import { readFileSync } from "node:fs";
 import { totalmem } from "node:os";

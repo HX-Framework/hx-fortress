@@ -979,10 +979,11 @@ export async function handleVaultRpc(
             // abandons the RPC a little after the PG deadline, and a rebuild that
             // starts after that is answered to nobody: the caller has already
             // counted it as not answered in time and will send it again. Its
-            // read and parse are the largest memory this process takes, and on
-            // one host 78 % of the rebuilds it ran had waited past their caller,
-            // up to 7.9 hours, one after another. It answers the deadline's own
-            // error, which the caller already sends again later.
+            // read and parse are the largest memory this process takes: on one
+            // host, 4,713 of the 6,004 rebuilds it answered in a day had waited
+            // past their caller, the longest 7.9 hours, and they ran back to back
+            // all day. It answers the deadline's own error instead, which the
+            // caller already sends again later.
             const left = reindexWaitLimitMs() - (Date.now() - arrivedAt);
             if (left <= 0) throw staleReindex(Date.now() - arrivedAt, logger);
             try {
