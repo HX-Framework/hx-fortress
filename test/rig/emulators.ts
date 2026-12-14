@@ -27,10 +27,19 @@ export interface EmulatorImage {
   digest: string;
 }
 
+/** MinIO's server as Silo (github.com/pgsty/silo) builds it: a maintained fork
+ *  of MinIO's source. MinIO no longer publishes its community server: Docker
+ *  Hub's minio/minio repository is gone, quay.io/minio/minio answers 401 to an
+ *  anonymous pull, dl.min.io answers 410, and github.com/minio/minio is
+ *  archived. Silo keeps what this rig relies on: the `server /data` command,
+ *  MINIO_ROOT_USER and MINIO_ROOT_PASSWORD, port 9000 and /minio/health/live.
+ *  Its images carry signed build provenance, which
+ *  `gh attestation verify oci://index.docker.io/pgsty/silo@<digest> --repo pgsty/silo`
+ *  checks. */
 export const MINIO_IMAGE: EmulatorImage = {
-  image: "quay.io/minio/minio",
-  tag: "RELEASE.2025-04-22T22-12-26Z",
-  digest: "sha256:a1ea29fa28355559ef137d71fc570e508a214ec84ff8083e39bc5428980b015e",
+  image: "pgsty/silo",
+  tag: "RELEASE.2026-12-07T07-00-00Z",
+  digest: "sha256:03a0c8c46c8d171499b7a7765aaea4e868b1efa6c2706b792f863ceffcf3a293",
 };
 
 export const FAKE_GCS_IMAGE: EmulatorImage = {
